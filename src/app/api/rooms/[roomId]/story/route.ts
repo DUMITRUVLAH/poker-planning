@@ -21,6 +21,9 @@ export async function POST(
     return NextResponse.json({ error: 'Only facilitator can set story' }, { status: 403 })
   }
 
+  // Delete existing votes when story changes, then reset status
+  await supabase.from('votes').delete().eq('room_id', roomId)
+
   const { error } = await supabase
     .from('rooms')
     .update({ current_story: story, status: 'voting' })

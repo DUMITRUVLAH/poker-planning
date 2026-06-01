@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createSupabase } from '@/lib/supabase'
+import { createSupabase, DECKS } from '@/lib/supabase'
 import { customAlphabet } from 'nanoid'
 
 const nanoid = customAlphabet('abcdefghijklmnopqrstuvwxyz0123456789', 8)
@@ -7,8 +7,12 @@ const nanoid = customAlphabet('abcdefghijklmnopqrstuvwxyz0123456789', 8)
 export async function POST(req: NextRequest) {
   const { name, facilitatorName, deck = 'fibonacci' } = await req.json()
 
-  if (!name || !facilitatorName) {
+  if (!name?.trim() || !facilitatorName?.trim()) {
     return NextResponse.json({ error: 'name and facilitatorName required' }, { status: 400 })
+  }
+
+  if (!Object.keys(DECKS).includes(deck)) {
+    return NextResponse.json({ error: 'Invalid deck' }, { status: 400 })
   }
 
   const supabase = createSupabase()
@@ -17,7 +21,7 @@ export async function POST(req: NextRequest) {
 
   const { error: roomError } = await supabase.from('rooms').insert({
     id: roomId,
-    name,
+    name: name.trim(),
     facilitator_id: facilitatorId,
     deck,
     status: 'voting',
@@ -28,7 +32,7 @@ export async function POST(req: NextRequest) {
   const { error: participantError } = await supabase.from('participants').insert({
     id: facilitatorId,
     room_id: roomId,
-    name: facilitatorName,
+    name: facilitatorName.trim(),
     is_spectator: false,
   })
 
