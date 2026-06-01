@@ -152,7 +152,7 @@ function HomeContent() {
           </p>
         </div>
 
-        <div className="rounded-[var(--radius)] border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-xl overflow-hidden">
+        <div className="rounded-[var(--radius)] border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden" style={{ boxShadow: "0 4px 6px -1px hsl(222 47% 11% / 0.06), 0 2px 4px -2px hsl(222 47% 11% / 0.04), 0 0 0 1px hsl(var(--border))" }}>
           <div className="flex border-b border-[hsl(var(--border))]">
             {(["create", "join"] as const).map((t) => (
               <button
@@ -277,17 +277,17 @@ const inputStyle = `
   .input-base {
     width: 100%;
     padding: 0.625rem 1rem;
-    background: hsl(var(--muted));
-    border: 1px solid hsl(var(--input));
+    background: hsl(0 0% 100%);
+    border: 1.5px solid hsl(var(--border));
     border-radius: calc(var(--radius) - 2px);
     color: hsl(var(--foreground));
     font-size: 0.875rem;
     outline: none;
     transition: border-color 0.15s, box-shadow 0.15s;
   }
-  .input-base::placeholder { color: hsl(var(--muted-foreground)); opacity: 0.7; }
+  .input-base::placeholder { color: hsl(var(--muted-foreground)); }
   .input-base:focus {
     border-color: hsl(var(--ring));
-    box-shadow: 0 0 0 2px hsl(var(--ring) / 0.2);
+    box-shadow: 0 0 0 3px hsl(var(--ring) / 0.15);
   }
 `;
