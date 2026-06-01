@@ -48,8 +48,8 @@ function HomeContent() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      sessionStorage.setItem(`participant_${data.roomId}`, data.participantId);
-      sessionStorage.setItem(`facilitator_${data.roomId}`, data.participantId);
+      localStorage.setItem(`participant_${data.roomId}`, data.participantId);
+      localStorage.setItem(`facilitator_${data.roomId}`, data.participantId);
       setCreatedRoom({ roomId: data.roomId, name: roomName });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Something went wrong");
@@ -71,7 +71,7 @@ function HomeContent() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      sessionStorage.setItem(`participant_${roomId}`, data.participantId);
+      localStorage.setItem(`participant_${roomId}`, data.participantId);
       router.push(`/room/${roomId}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Something went wrong");

@@ -5,11 +5,12 @@ import { useParams, useRouter } from "next/navigation";
 import { createSupabase, DECKS, type Room, type Participant, type Vote } from "@/lib/supabase";
 
 const supabase = createSupabase();
+const OFFLINE_THRESHOLD_MS = 90_000; // 90s without heartbeat = zombie
 
-// ── Stats helpers ──────────────────────────────────────────────────────────────
+// ── Helpers ────────────────────────────────────────────────────────────────────
 
 function getStats(values: string[]) {
-  const nums = values.filter((v) => !isNaN(Number(v)) && v !== "").map(Number);
+  const nums = values.filter((v) => v !== "" && !isNaN(Number(v))).map(Number);
   if (nums.length === 0) return null;
   const avg = nums.reduce((a, b) => a + b, 0) / nums.length;
   const sorted = [...nums].sort((a, b) => a - b);
@@ -17,34 +18,53 @@ function getStats(values: string[]) {
   nums.forEach((n) => { freq[n] = (freq[n] || 0) + 1; });
   const maxFreq = Math.max(...Object.values(freq));
   const mode = Object.keys(freq).filter((k) => freq[Number(k)] === maxFreq).map(Number);
-  const isConsensus = new Set(nums).size === 1;
-  const range = sorted[sorted.length - 1] - sorted[0];
-  return { avg, sorted, mode, isConsensus, range, min: sorted[0], max: sorted[sorted.length - 1] };
+  return {
+    avg,
+    sorted,
+    mode,
+    isConsensus: new Set(nums).size === 1,
+    range: sorted[sorted.length - 1] - sorted[0],
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+  };
+}
+
+function isOnline(p: Participant) {
+  if (!p.last_seen) return true;
+  return Date.now() - new Date(p.last_seen).getTime() < OFFLINE_THRESHOLD_MS;
+}
+
+function formatTime(s: number) {
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  return `${m}:${sec.toString().padStart(2, "0")}`;
 }
 
 // ── Toast ──────────────────────────────────────────────────────────────────────
 
+type ToastType = "info" | "success" | "warning";
+
 function useToast() {
-  const [toasts, setToasts] = useState<{ id: number; msg: string; type: "info" | "success" }[]>([]);
+  const [toasts, setToasts] = useState<{ id: number; msg: string; type: ToastType }[]>([]);
   const counter = useRef(0);
-  const show = useCallback((msg: string, type: "info" | "success" = "info") => {
+  const show = useCallback((msg: string, type: ToastType = "info") => {
     const id = ++counter.current;
-    setToasts((prev) => [...prev, { id, msg, type }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3000);
+    setToasts((prev) => [...prev.slice(-3), { id, msg, type }]);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
   }, []);
   return { toasts, show };
 }
 
-function ToastContainer({ toasts }: { toasts: { id: number; msg: string; type: "info" | "success" }[] }) {
+function ToastContainer({ toasts }: { toasts: { id: number; msg: string; type: ToastType }[] }) {
+  const colors: Record<ToastType, string> = {
+    success: "bg-[hsl(var(--success))] text-white border-transparent",
+    warning: "bg-[hsl(var(--warning))] text-white border-transparent",
+    info: "bg-[hsl(var(--card))] text-[hsl(var(--foreground))] border-[hsl(var(--border))]",
+  };
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none">
+    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs">
       {toasts.map((t) => (
-        <div key={t.id}
-          className={`px-4 py-2.5 rounded-[var(--radius)] text-sm font-medium shadow-lg animate-slide-in border ${
-            t.type === "success"
-              ? "bg-[hsl(var(--success))] text-white border-[hsl(var(--success))]"
-              : "bg-[hsl(var(--card))] text-[hsl(var(--foreground))] border-[hsl(var(--border))]"
-          }`}>
+        <div key={t.id} className={`px-4 py-2.5 rounded-[var(--radius)] text-sm font-medium shadow-lg border animate-slide-in ${colors[t.type]}`}>
           {t.msg}
         </div>
       ))}
@@ -61,7 +81,9 @@ function VoteCard({ value, selected, disabled, onClick }: {
     <button
       onClick={onClick}
       disabled={disabled}
-      className={`relative w-12 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 font-bold text-base sm:text-lg transition-all duration-150 select-none
+      aria-pressed={selected}
+      aria-label={`Vote ${value}`}
+      className={`relative w-11 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 font-bold text-sm sm:text-base transition-all duration-150 select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] focus-visible:ring-offset-2
         ${disabled ? "opacity-40 cursor-not-allowed" : ""}
         ${selected && !disabled
           ? "border-[hsl(var(--primary))] text-white shadow-lg scale-110 -translate-y-1.5"
@@ -78,21 +100,25 @@ function VoteCard({ value, selected, disabled, onClick }: {
 
 // ── ParticipantCard ────────────────────────────────────────────────────────────
 
-function ParticipantCard({ participant, vote, revealed, isMe }: {
-  participant: Participant; vote: Vote | undefined; revealed: boolean; isMe: boolean;
+function ParticipantCard({ participant, vote, revealed, isMe, online }: {
+  participant: Participant; vote: Vote | undefined; revealed: boolean; isMe: boolean; online: boolean;
 }) {
   const hasVoted = vote?.value != null;
   return (
     <div className="flex flex-col items-center gap-1.5 min-w-[60px]">
-      <div className={`relative w-12 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 flex items-center justify-center font-bold text-sm sm:text-base transition-all duration-500
-        ${participant.is_spectator
-          ? "border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
-          : revealed && hasVoted
-          ? "border-[hsl(var(--success)/0.6)] bg-[hsl(var(--success)/0.1)] text-[hsl(var(--success))]"
-          : hasVoted
-          ? "border-[hsl(var(--primary)/0.5)] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))]"
-          : "border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
-        }`}>
+      <div
+        aria-label={`${participant.name}${hasVoted ? " voted" : " not voted"}${!online ? " offline" : ""}`}
+        className={`relative w-11 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 flex items-center justify-center font-bold text-xs sm:text-sm transition-all duration-500
+          ${!online ? "opacity-40" : ""}
+          ${participant.is_spectator
+            ? "border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
+            : revealed && hasVoted
+            ? "border-[hsl(var(--success)/0.6)] bg-[hsl(var(--success)/0.1)] text-[hsl(var(--success))]"
+            : hasVoted
+            ? "border-[hsl(var(--primary)/0.5)] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))]"
+            : "border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
+          }`}
+      >
         {participant.is_spectator ? "👁" : revealed && hasVoted ? vote!.value : hasVoted ? (
           <svg width="14" height="10" viewBox="0 0 14 10" fill="none">
             <path d="M1.5 5L5 8.5L12.5 1.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -103,6 +129,11 @@ function ParticipantCard({ participant, vote, revealed, isMe }: {
             You
           </span>
         )}
+        {!online && (
+          <span className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 text-[8px] bg-[hsl(var(--muted-foreground))] text-white rounded px-1 leading-3">
+            away
+          </span>
+        )}
       </div>
       <span className="text-[11px] text-[hsl(var(--muted-foreground))] text-center max-w-[68px] truncate">
         {participant.name}
@@ -111,36 +142,50 @@ function ParticipantCard({ participant, vote, revealed, isMe }: {
   );
 }
 
-// ── Results panel ──────────────────────────────────────────────────────────────
+// ── Results ────────────────────────────────────────────────────────────────────
 
-function ResultsPanel({ votes, participants }: { votes: Vote[]; participants: Participant[] }) {
+function ResultsPanel({ votes, participants, onExport }: {
+  votes: Vote[]; participants: Participant[]; onExport: () => void;
+}) {
   const values = votes.filter((v) => v.value != null).map((v) => v.value!);
   const stats = getStats(values);
-  const sorted = [...votes].filter((v) => v.value != null).sort((a, b) => {
-    const na = Number(a.value), nb = Number(b.value);
-    if (!isNaN(na) && !isNaN(nb)) return na - nb;
-    return (a.value || "").localeCompare(b.value || "");
-  });
+  const sorted = [...votes]
+    .filter((v) => v.value != null)
+    .sort((a, b) => {
+      const na = Number(a.value), nb = Number(b.value);
+      if (!isNaN(na) && !isNaN(nb)) return na - nb;
+      return (a.value || "").localeCompare(b.value || "");
+    });
 
   return (
     <div className="rounded-[var(--radius)] border border-[hsl(var(--primary)/0.3)] p-5 animate-fade-in"
       style={{ background: "linear-gradient(135deg, hsl(228 76% 60% / 0.08), hsl(var(--card)))" }}>
       <div className="flex items-center justify-between mb-4">
-        <p className="text-xs text-[hsl(var(--primary))] uppercase tracking-wider font-semibold">Results</p>
-        {stats?.isConsensus && (
-          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[hsl(var(--success)/0.15)] text-[hsl(var(--success))] border border-[hsl(var(--success)/0.3)]">
-            ✓ Consensus!
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          <p className="text-xs text-[hsl(var(--primary))] uppercase tracking-wider font-semibold">Results</p>
+          {stats?.isConsensus && (
+            <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[hsl(var(--success)/0.15)] text-[hsl(var(--success))] border border-[hsl(var(--success)/0.3)]">
+              ✓ Consensus
+            </span>
+          )}
+          {stats && !stats.isConsensus && stats.range > 5 && (
+            <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[hsl(var(--warning)/0.15)] text-[hsl(var(--warning))] border border-[hsl(var(--warning)/0.3)]">
+              ⚠ High variance
+            </span>
+          )}
+        </div>
+        <button onClick={onExport}
+          className="text-xs px-3 py-1.5 rounded-lg border border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted))] transition-colors">
+          Export CSV
+        </button>
       </div>
 
-      {/* Vote cards */}
-      <div className="flex flex-wrap gap-3 mb-5">
+      <div className="flex flex-wrap gap-2 sm:gap-3 mb-5">
         {sorted.map((v) => {
           const p = participants.find((pt) => pt.id === v.participant_id);
           return (
             <div key={v.id} className="flex flex-col items-center gap-1">
-              <div className="w-12 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 border-[hsl(var(--primary)/0.5)] flex items-center justify-center font-bold text-lg text-[hsl(var(--primary))]"
+              <div className="w-11 h-16 sm:w-14 sm:h-20 rounded-[var(--radius)] border-2 border-[hsl(var(--primary)/0.5)] flex items-center justify-center font-bold text-base sm:text-lg text-[hsl(var(--primary))]"
                 style={{ background: "hsl(var(--primary) / 0.08)" }}>
                 {v.value}
               </div>
@@ -150,7 +195,6 @@ function ResultsPanel({ votes, participants }: { votes: Vote[]; participants: Pa
         })}
       </div>
 
-      {/* Stats */}
       {stats && (
         <div className="border-t border-[hsl(var(--primary)/0.2)] pt-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
           <Stat label="Average" value={stats.avg % 1 === 0 ? String(stats.avg) : stats.avg.toFixed(1)} highlight />
@@ -172,6 +216,74 @@ function Stat({ label, value, highlight }: { label: string; value: string; highl
   );
 }
 
+// ── Story Queue ────────────────────────────────────────────────────────────────
+
+type StoryItem = { id: string; title: string; estimate: string | null };
+
+function StoryQueue({ stories, currentIndex, onSelect, isFacilitator }: {
+  stories: StoryItem[]; currentIndex: number; onSelect: (i: number) => void; isFacilitator: boolean;
+}) {
+  if (stories.length === 0) return null;
+  return (
+    <div className="rounded-[var(--radius)] border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4">
+      <p className="text-xs font-semibold text-[hsl(var(--muted-foreground))] uppercase tracking-wider mb-3">
+        Story Queue ({stories.length})
+      </p>
+      <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
+        {stories.map((s, i) => (
+          <button key={s.id} onClick={() => isFacilitator && onSelect(i)}
+            className={`flex items-center justify-between px-3 py-2 rounded-lg text-left text-sm transition-colors ${
+              i === currentIndex
+                ? "bg-[hsl(var(--primary)/0.12)] border border-[hsl(var(--primary)/0.3)] text-[hsl(var(--foreground))]"
+                : "hover:bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
+            } ${!isFacilitator ? "cursor-default" : ""}`}>
+            <span className="truncate flex-1">{i + 1}. {s.title}</span>
+            {s.estimate && (
+              <span className="ml-2 shrink-0 text-xs font-bold px-1.5 py-0.5 rounded bg-[hsl(var(--success)/0.15)] text-[hsl(var(--success))]">
+                {s.estimate}
+              </span>
+            )}
+            {i === currentIndex && !s.estimate && (
+              <span className="ml-2 shrink-0 text-xs font-medium px-1.5 py-0.5 rounded bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]">
+                active
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Timer ─────────────────────────────────────────────────────────────────────
+
+function RoundTimer({ seconds, running, onToggle, onReset, isFacilitator }: {
+  seconds: number; running: boolean; onToggle: () => void; onReset: () => void; isFacilitator: boolean;
+}) {
+  const urgent = seconds > 0 && seconds <= 30;
+  return (
+    <div className={`flex items-center gap-3 px-3 py-2 rounded-[var(--radius)] border transition-colors ${
+      urgent ? "border-[hsl(var(--warning)/0.5)] bg-[hsl(var(--warning)/0.08)]" : "border-[hsl(var(--border))] bg-[hsl(var(--muted))]"
+    }`}>
+      <span className={`font-mono font-bold text-lg tabular-nums ${urgent ? "text-[hsl(var(--warning))]" : "text-[hsl(var(--foreground))]"}`}>
+        {formatTime(seconds)}
+      </span>
+      {isFacilitator && (
+        <div className="flex gap-1">
+          <button onClick={onToggle} aria-label={running ? "Pause timer" : "Start timer"}
+            className="text-xs px-2 py-1 rounded border border-[hsl(var(--border))] hover:bg-[hsl(var(--secondary))] transition-colors text-[hsl(var(--foreground))]">
+            {running ? "⏸" : "▶"}
+          </button>
+          <button onClick={onReset} aria-label="Reset timer"
+            className="text-xs px-2 py-1 rounded border border-[hsl(var(--border))] hover:bg-[hsl(var(--secondary))] transition-colors text-[hsl(var(--muted-foreground))]">
+            ↺
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Main Page ──────────────────────────────────────────────────────────────────
 
 export default function RoomPage() {
@@ -189,93 +301,152 @@ export default function RoomPage() {
   const [copyMsg, setCopyMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [autoReveal, setAutoReveal] = useState(false);
+  const [stories, setStories] = useState<StoryItem[]>([]);
+  const [currentStoryIndex, setCurrentStoryIndex] = useState(0);
+  const [timerSeconds, setTimerSeconds] = useState(300);
+  const [timerRunning, setTimerRunning] = useState(false);
   const storyInputRef = useRef<HTMLInputElement>(null);
-  const prevParticipantCount = useRef(0);
   const prevVoteCount = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const isFacilitator = !!(myParticipantId && room && room.facilitator_id === myParticipantId);
   const myParticipant = participants.find((p) => p.id === myParticipantId);
   const revealed = room?.status === "revealed";
-  const voters = participants.filter((p) => !p.is_spectator);
-  const voteCount = votes.filter((v) => voters.some((p) => p.id === v.participant_id) && v.value != null).length;
-  const allVoted = voters.length > 0 && voteCount === voters.length;
+  const onlineVoters = participants.filter((p) => !p.is_spectator && isOnline(p));
+  const voteCount = votes.filter((v) => onlineVoters.some((p) => p.id === v.participant_id) && v.value != null).length;
+  const allVoted = onlineVoters.length > 0 && voteCount === onlineVoters.length;
 
-  const loadData = useCallback(async () => {
-    const [roomRes, participantsRes, votesRes] = await Promise.all([
-      supabase.from("rooms").select("*").eq("id", roomId).single(),
-      supabase.from("participants").select("*").eq("room_id", roomId),
-      supabase.from("votes").select("*").eq("room_id", roomId).eq("story_index", 0),
-    ]);
-    if (roomRes.data) setRoom(roomRes.data);
-    if (participantsRes.data) {
-      setParticipants(participantsRes.data);
-      prevParticipantCount.current = participantsRes.data.length;
-    }
-    if (votesRes.data) {
-      setVotes(votesRes.data);
-      const myId = sessionStorage.getItem(`participant_${roomId}`);
-      const mine = votesRes.data.find((v: Vote) => v.participant_id === myId);
-      setMyVote(mine?.value ?? null);
-    }
-  }, [roomId]);
-
-  // Heartbeat — update last_seen every 30s
+  // Timer
   useEffect(() => {
-    if (!myParticipantId) return;
-    const interval = setInterval(() => {
-      supabase.from("participants").update({ last_seen: new Date().toISOString() }).eq("id", myParticipantId);
-    }, 30000);
-    return () => clearInterval(interval);
-  }, [myParticipantId]);
+    if (timerRunning) {
+      timerRef.current = setInterval(() => {
+        setTimerSeconds((s) => {
+          if (s <= 1) {
+            setTimerRunning(false);
+            showToast("Time's up!", "warning");
+            return 0;
+          }
+          return s - 1;
+        });
+      }, 1000);
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current);
+    }
+    return () => { if (timerRef.current) clearInterval(timerRef.current); };
+  }, [timerRunning, showToast]);
 
-  // Auto-reveal when all voted
+  // Auto-reveal
   useEffect(() => {
-    if (autoReveal && allVoted && !revealed && isFacilitator && voters.length > 0) {
+    if (autoReveal && allVoted && !revealed && isFacilitator && onlineVoters.length > 0) {
       handleReveal();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allVoted, autoReveal, revealed, isFacilitator]);
 
-  useEffect(() => {
-    const pid = sessionStorage.getItem(`participant_${roomId}`);
-    if (!pid) {
-      router.push(`/?join=${roomId}`);
-      return;
+  const loadData = useCallback(async () => {
+    const [roomRes, participantsRes, votesRes, storiesRes] = await Promise.all([
+      supabase.from("rooms").select("*").eq("id", roomId).single(),
+      supabase.from("participants").select("*").eq("room_id", roomId),
+      supabase.from("votes").select("*").eq("room_id", roomId).eq("story_index", currentStoryIndex),
+      supabase.from("stories").select("*").eq("room_id", roomId).order("index"),
+    ]);
+    if (roomRes.data) setRoom(roomRes.data);
+    if (participantsRes.data) setParticipants(participantsRes.data);
+    if (votesRes.data) {
+      setVotes(votesRes.data);
+      const myId = localStorage.getItem(`participant_${roomId}`);
+      const mine = votesRes.data.find((v: Vote) => v.participant_id === myId);
+      setMyVote(mine?.value ?? null);
     }
-    setMyParticipantId(pid);
-    loadData().then(() => setLoading(false));
+    if (storiesRes.data) {
+      setStories(storiesRes.data.map((s) => ({ id: s.id, title: s.title, estimate: s.final_estimate })));
+    }
+  }, [roomId, currentStoryIndex]);
 
+  // Heartbeat
+  useEffect(() => {
+    if (!myParticipantId) return;
+    const interval = setInterval(() => {
+      supabase.from("participants").update({ last_seen: new Date().toISOString() }).eq("id", myParticipantId);
+    }, 30_000);
+    return () => clearInterval(interval);
+  }, [myParticipantId]);
+
+  // Refresh participants periodically to detect zombies
+  useEffect(() => {
+    const interval = setInterval(() => {
+      supabase.from("participants").select("*").eq("room_id", roomId).then(({ data }) => {
+        if (data) setParticipants(data);
+      });
+    }, 45_000);
+    return () => clearInterval(interval);
+  }, [roomId]);
+
+  useEffect(() => {
+    async function init() {
+      const stored = localStorage.getItem(`participant_${roomId}`);
+      if (stored) {
+        // Verify identity is still valid
+        const res = await fetch(`/api/rooms/${roomId}/rejoin`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ participantId: stored }),
+        });
+        const data = await res.json();
+        if (data.valid) {
+          setMyParticipantId(stored);
+          await loadData();
+          setLoading(false);
+          return;
+        }
+        // Identity expired — remove and ask to rejoin
+        localStorage.removeItem(`participant_${roomId}`);
+      }
+      router.push(`/?join=${roomId}`);
+    }
+    init();
+  }, [roomId, router, loadData]);
+
+  useEffect(() => {
+    if (!myParticipantId) return;
     const channel = supabase
-      .channel(`room:${roomId}`)
+      .channel(`room:${roomId}:${myParticipantId}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "rooms", filter: `id=eq.${roomId}` }, (payload) => {
-        setRoom(payload.new as Room);
-        if ((payload.new as Room).status === "revealed") showToast("Votes revealed!", "success");
-        if ((payload.new as Room).status === "voting" && (payload.old as Room)?.status === "revealed") {
+        const updated = payload.new as Room;
+        setRoom(updated);
+        if (updated.status === "revealed") {
+          showToast("Votes revealed!", "success");
+          setTimerRunning(false);
+        }
+        if (updated.status === "voting" && (payload.old as Room)?.status === "revealed") {
           setMyVote(null);
           setVotes([]);
+          prevVoteCount.current = 0;
           showToast("New round started");
         }
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "participants", filter: `room_id=eq.${roomId}` }, () => {
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "participants", filter: `room_id=eq.${roomId}` }, (payload) => {
+        const newP = payload.new as Participant;
+        if (newP.id !== myParticipantId) showToast(`${newP.name} joined`);
         supabase.from("participants").select("*").eq("room_id", roomId).then(({ data }) => {
-          if (!data) return;
-          const prev = prevParticipantCount.current;
-          if (data.length > prev) {
-            const newP = data[data.length - 1];
-            showToast(`${newP.name} joined`);
-          }
-          prevParticipantCount.current = data.length;
-          setParticipants(data);
+          if (data) setParticipants(data);
+        });
+      })
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "participants", filter: `room_id=eq.${roomId}` }, () => {
+        supabase.from("participants").select("*").eq("room_id", roomId).then(({ data }) => {
+          if (data) setParticipants(data);
         });
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "votes", filter: `room_id=eq.${roomId}` }, () => {
-        supabase.from("votes").select("*").eq("room_id", roomId).eq("story_index", 0).then(({ data }) => {
+        supabase.from("votes").select("*").eq("room_id", roomId).eq("story_index", currentStoryIndex).then(({ data }) => {
           if (!data) return;
           const newCount = data.filter((v: Vote) => v.value != null).length;
-          if (newCount > prevVoteCount.current) showToast("Someone voted");
-          prevVoteCount.current = newCount;
+          // Only show "X voted" as a count change, not timing — preserves vote confidentiality
+          if (newCount !== prevVoteCount.current) {
+            prevVoteCount.current = newCount;
+          }
           setVotes(data);
-          const myId = sessionStorage.getItem(`participant_${roomId}`);
+          const myId = localStorage.getItem(`participant_${roomId}`);
           const mine = data.find((v: Vote) => v.participant_id === myId);
           setMyVote(mine?.value ?? null);
         });
@@ -283,17 +454,22 @@ export default function RoomPage() {
       .subscribe();
 
     return () => { supabase.removeChannel(channel); };
-  }, [roomId, router, loadData, showToast]);
+  }, [roomId, myParticipantId, currentStoryIndex, showToast]);
 
   async function castVote(value: string) {
     if (!myParticipantId || revealed) return;
+    const prev = myVote;
     const newVote = myVote === value ? null : value;
-    setMyVote(newVote);
-    await fetch(`/api/rooms/${roomId}/vote`, {
+    setMyVote(newVote); // optimistic
+    const res = await fetch(`/api/rooms/${roomId}/vote`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ participantId: myParticipantId, value: newVote, storyIndex: 0 }),
+      body: JSON.stringify({ participantId: myParticipantId, value: newVote, storyIndex: currentStoryIndex }),
     });
+    if (!res.ok) {
+      setMyVote(prev); // rollback on error
+      showToast("Failed to submit vote", "warning");
+    }
   }
 
   async function handleReveal() {
@@ -307,29 +483,79 @@ export default function RoomPage() {
   async function handleReset() {
     setMyVote(null);
     setVotes([]);
+    prevVoteCount.current = 0;
+    setTimerSeconds(300);
+    setTimerRunning(false);
     await fetch(`/api/rooms/${roomId}/reset`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ facilitatorId: myParticipantId, storyIndex: 0 }),
+      body: JSON.stringify({ facilitatorId: myParticipantId, storyIndex: currentStoryIndex }),
     });
   }
 
   async function handleSetStory(e: React.FormEvent) {
     e.preventDefault();
     if (!storyInput.trim()) return;
+    const title = storyInput.trim();
+
+    // Save to stories table
+    const newIndex = stories.length;
+    const { data: newStory } = await supabase.from("stories").insert({
+      room_id: roomId,
+      title,
+      index: newIndex,
+    }).select().single();
+
+    if (newStory) {
+      setStories((prev) => [...prev, { id: newStory.id, title, estimate: null }]);
+    }
+
     setMyVote(null);
     setVotes([]);
+    prevVoteCount.current = 0;
+    setCurrentStoryIndex(newIndex);
+
     await fetch(`/api/rooms/${roomId}/story`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ facilitatorId: myParticipantId, story: storyInput.trim() }),
+      body: JSON.stringify({ facilitatorId: myParticipantId, story: title }),
     });
     setStoryInput("");
     showToast("Story set!", "success");
   }
 
+  async function handleSelectStory(index: number) {
+    if (!isFacilitator) return;
+    const story = stories[index];
+    if (!story) return;
+    setCurrentStoryIndex(index);
+    setMyVote(null);
+    setVotes([]);
+    prevVoteCount.current = 0;
+
+    await fetch(`/api/rooms/${roomId}/story`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ facilitatorId: myParticipantId, story: story.title }),
+    });
+  }
+
+  async function handleSaveEstimate(estimate: string) {
+    if (!isFacilitator) return;
+    const story = stories[currentStoryIndex];
+    if (!story) return;
+
+    await supabase.from("stories").update({ final_estimate: estimate }).eq("id", story.id);
+    setStories((prev) => prev.map((s, i) => i === currentStoryIndex ? { ...s, estimate } : s));
+    showToast(`Saved: ${estimate} points`, "success");
+  }
+
+  function handleExportCSV() {
+    window.open(`/api/rooms/${roomId}/export`, "_blank");
+  }
+
   function copyRoomLink() {
-    navigator.clipboard.writeText(`${window.location.origin}/room/${roomId}`);
+    navigator.clipboard.writeText(`${window.location.origin}/room/${roomId}`).catch(() => {});
     setCopyMsg("Copied!");
     setTimeout(() => setCopyMsg(""), 2000);
   }
@@ -356,6 +582,7 @@ export default function RoomPage() {
   }
 
   const deck = DECKS[room.deck] || DECKS.fibonacci;
+  const offlineVoters = participants.filter((p) => !p.is_spectator && !isOnline(p));
 
   return (
     <div className="flex-1 flex flex-col min-h-screen">
@@ -371,14 +598,20 @@ export default function RoomPage() {
               <h1 className="font-bold text-[hsl(var(--foreground))] truncate leading-tight">{room.name}</h1>
               <p className="text-xs text-[hsl(var(--muted-foreground))]">
                 {room.deck} · {participants.length} participant{participants.length !== 1 ? "s" : ""}
-                {isFacilitator && <span className="ml-1 text-[hsl(var(--primary))]">· You are facilitator</span>}
+                {isFacilitator && <span className="ml-1 text-[hsl(var(--primary))] font-medium">· Facilitator</span>}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <code className="text-xs text-[hsl(var(--muted-foreground))] hidden sm:block bg-[hsl(var(--muted))] px-2 py-1 rounded-md">{roomId}</code>
+            <RoundTimer
+              seconds={timerSeconds}
+              running={timerRunning}
+              onToggle={() => setTimerRunning((v) => !v)}
+              onReset={() => { setTimerSeconds(300); setTimerRunning(false); }}
+              isFacilitator={isFacilitator}
+            />
             <button onClick={copyRoomLink}
-              className="px-3 py-1.5 text-xs bg-[hsl(var(--secondary))] hover:bg-[hsl(var(--muted))] text-[hsl(var(--secondary-foreground))] rounded-lg border border-[hsl(var(--border))] transition-colors">
+              className="px-3 py-1.5 text-xs bg-[hsl(var(--secondary))] hover:bg-[hsl(var(--muted))] text-[hsl(var(--secondary-foreground))] rounded-lg border border-[hsl(var(--border))] transition-colors hidden sm:block">
               {copyMsg || "Copy Link"}
             </button>
           </div>
@@ -387,13 +620,23 @@ export default function RoomPage() {
 
       <div className="flex-1 max-w-5xl mx-auto w-full px-4 py-6 flex flex-col gap-5">
 
+        {/* Offline warning */}
+        {offlineVoters.length > 0 && (
+          <div className="px-4 py-2.5 rounded-[var(--radius)] bg-[hsl(var(--warning)/0.1)] border border-[hsl(var(--warning)/0.3)] text-[hsl(var(--warning))] text-sm flex items-center gap-2">
+            <span>⚠</span>
+            <span>{offlineVoters.map((p) => p.name).join(", ")} {offlineVoters.length === 1 ? "appears" : "appear"} offline and {offlineVoters.length === 1 ? "won't" : "won't"} block voting</span>
+          </div>
+        )}
+
         {/* Current Story */}
         <div className="rounded-[var(--radius)] border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 animate-fade-in">
           {room.current_story ? (
             <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-xs text-[hsl(var(--muted-foreground))] uppercase tracking-wider mb-1 font-medium">Estimating</p>
-                <p className="text-[hsl(var(--foreground))] font-semibold text-lg leading-snug">{room.current_story}</p>
+              <div className="min-w-0">
+                <p className="text-xs text-[hsl(var(--muted-foreground))] uppercase tracking-wider mb-1 font-medium">
+                  Estimating {stories.length > 0 && <span className="text-[hsl(var(--primary))]">({currentStoryIndex + 1}/{stories.length})</span>}
+                </p>
+                <p className="text-[hsl(var(--foreground))] font-semibold text-lg leading-snug truncate">{room.current_story}</p>
               </div>
               {isFacilitator && (
                 <button onClick={() => { setStoryInput(room.current_story || ""); storyInputRef.current?.focus(); }}
@@ -404,7 +647,7 @@ export default function RoomPage() {
             </div>
           ) : (
             <p className="text-[hsl(var(--muted-foreground))] text-sm italic">
-              {isFacilitator ? "Set a story below to start voting" : "Waiting for the facilitator to set a story…"}
+              {isFacilitator ? "Add a story below to start voting" : "Waiting for the facilitator to set a story…"}
             </p>
           )}
         </div>
@@ -414,55 +657,84 @@ export default function RoomPage() {
           <div className="flex flex-col gap-3 animate-slide-in">
             <form onSubmit={handleSetStory} className="flex gap-2">
               <input ref={storyInputRef} type="text" value={storyInput} onChange={(e) => setStoryInput(e.target.value)}
-                placeholder="Story title, e.g. 'As a user I want to login via SSO'"
+                placeholder="Add story, e.g. 'As a user I want to login via SSO'"
                 className="flex-1 px-4 py-2.5 bg-[hsl(var(--muted))] border border-[hsl(var(--input))] rounded-[var(--radius)] text-[hsl(var(--foreground))] placeholder-[hsl(var(--muted-foreground))] text-sm outline-none focus:border-[hsl(var(--ring))] focus:ring-1 focus:ring-[hsl(var(--ring)/0.3)] transition-all" />
               <button type="submit"
                 className="px-4 py-2.5 bg-[hsl(var(--secondary))] hover:bg-[hsl(var(--muted))] border border-[hsl(var(--border))] text-[hsl(var(--secondary-foreground))] text-sm rounded-[var(--radius)] transition-colors whitespace-nowrap font-medium">
-                Set Story
+                Add Story
               </button>
             </form>
-
-            {/* Auto-reveal toggle */}
-            <label className="flex items-center gap-2 cursor-pointer self-start">
-              <div onClick={() => setAutoReveal((v) => !v)}
-                className={`w-8 h-4 rounded-full transition-colors relative ${autoReveal ? "bg-[hsl(var(--primary))]" : "bg-[hsl(var(--border))]"}`}>
-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform ${autoReveal ? "translate-x-4" : "translate-x-0.5"}`} />
-              </div>
-              <span className="text-xs text-[hsl(var(--muted-foreground))]">Auto-reveal when all voted</span>
-            </label>
+            <div className="flex items-center gap-4">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoReveal}
+                  onClick={() => setAutoReveal((v) => !v)}
+                  className={`w-8 h-4 rounded-full transition-colors relative focus:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] ${autoReveal ? "bg-[hsl(var(--primary))]" : "bg-[hsl(var(--border))]"}`}>
+                  <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform ${autoReveal ? "translate-x-4" : "translate-x-0.5"}`} />
+                </button>
+                <span className="text-xs text-[hsl(var(--muted-foreground))]">Auto-reveal when all voted</span>
+              </label>
+            </div>
           </div>
         )}
 
+        {/* Story Queue */}
+        {stories.length > 0 && (
+          <StoryQueue stories={stories} currentIndex={currentStoryIndex} onSelect={handleSelectStory} isFacilitator={isFacilitator} />
+        )}
+
         {/* Participants */}
-        <Section title="Participants" badge={`${voteCount} / ${voters.length} voted`}>
+        <Section title="Participants" badge={`${voteCount} / ${onlineVoters.length} voted`}>
           <div className="flex flex-wrap gap-3 pt-1">
             {participants.map((p) => (
               <ParticipantCard key={p.id} participant={p}
                 vote={votes.find((v) => v.participant_id === p.id)}
                 revealed={revealed ?? false}
-                isMe={p.id === myParticipantId} />
+                isMe={p.id === myParticipantId}
+                online={isOnline(p)} />
             ))}
-            {participants.length === 0 && (
-              <p className="text-sm text-[hsl(var(--muted-foreground))] italic">No participants yet</p>
-            )}
           </div>
         </Section>
 
         {/* Progress bar */}
-        {!revealed && voters.length > 0 && (
-          <div className="h-1 rounded-full bg-[hsl(var(--border))] overflow-hidden -mt-2">
-            <div className="h-full rounded-full transition-all duration-500"
-              style={{ width: `${(voteCount / voters.length) * 100}%`, background: allVoted ? "hsl(var(--success))" : "var(--gradient-primary)" }} />
+        {!revealed && onlineVoters.length > 0 && (
+          <div className="h-1.5 rounded-full bg-[hsl(var(--border))] overflow-hidden -mt-2">
+            <div className="h-full rounded-full transition-all duration-700 ease-out"
+              style={{
+                width: `${(voteCount / onlineVoters.length) * 100}%`,
+                background: allVoted ? "hsl(var(--success))" : "var(--gradient-primary)"
+              }} />
           </div>
         )}
 
         {/* Results */}
-        {revealed && <ResultsPanel votes={votes} participants={participants} />}
+        {revealed && (
+          <>
+            <ResultsPanel votes={votes} participants={participants} onExport={handleExportCSV} />
+            {isFacilitator && (
+              <div className="flex gap-2 flex-wrap">
+                {(DECKS[room.deck] || DECKS.fibonacci).filter((v) => !isNaN(Number(v))).map((v) => (
+                  <button key={v} onClick={() => handleSaveEstimate(v)}
+                    className={`px-3 py-1.5 text-sm rounded-lg border transition-colors font-medium ${
+                      stories[currentStoryIndex]?.estimate === v
+                        ? "bg-[hsl(var(--success)/0.15)] border-[hsl(var(--success)/0.4)] text-[hsl(var(--success))]"
+                        : "border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]"
+                    }`}>
+                    {v}
+                  </button>
+                ))}
+                <span className="text-xs text-[hsl(var(--muted-foreground))] self-center ml-1">← Save final estimate</span>
+              </div>
+            )}
+          </>
+        )}
 
         {/* Voting cards */}
         {!myParticipant?.is_spectator && (
           <Section title="Your Vote" badge={myVote ? `Selected: ${myVote}` : undefined} badgeHighlight>
-            <div className="flex flex-wrap gap-2 sm:gap-3 pt-1">
+            <div className="flex flex-wrap gap-2 sm:gap-3 pt-1" role="group" aria-label="Vote cards">
               {deck.map((val) => (
                 <VoteCard key={val} value={val} selected={myVote === val}
                   disabled={revealed ?? false}
@@ -471,7 +743,7 @@ export default function RoomPage() {
             </div>
             {revealed && (
               <p className="text-xs text-[hsl(var(--muted-foreground))] mt-3">
-                Votes revealed — facilitator can start a new round.
+                Votes revealed — facilitator can start a new round or save the estimate above.
               </p>
             )}
           </Section>
@@ -479,30 +751,25 @@ export default function RoomPage() {
 
         {myParticipant?.is_spectator && (
           <div className="rounded-[var(--radius)] border border-[hsl(var(--border))] bg-[hsl(var(--muted))] px-4 py-3 text-sm text-[hsl(var(--muted-foreground))] text-center">
-            👁 You are in spectator mode — observing only
+            👁 Spectator mode — observing only
           </div>
         )}
 
-        {/* Facilitator action button */}
+        {/* Facilitator action */}
         {isFacilitator && (
           <div className="flex gap-3 pb-4">
             {!revealed ? (
               <button onClick={handleReveal} disabled={voteCount === 0}
-                className={`flex-1 py-3 font-semibold rounded-[var(--radius)] transition-all text-white ${
-                  voteCount === 0 ? "opacity-40 cursor-not-allowed" : ""}`}
+                className={`flex-1 py-3 font-semibold rounded-[var(--radius)] transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))] ${voteCount === 0 ? "opacity-40 cursor-not-allowed" : ""}`}
                 style={{
-                  background: voteCount === 0
-                    ? "hsl(var(--muted))"
-                    : allVoted
-                    ? "linear-gradient(135deg, hsl(142,71%,45%), hsl(142,71%,35%))"
-                    : "var(--gradient-primary)",
+                  background: voteCount === 0 ? "hsl(var(--muted))" : allVoted ? "linear-gradient(135deg, hsl(142,71%,45%), hsl(142,71%,35%))" : "var(--gradient-primary)",
                   color: voteCount === 0 ? "hsl(var(--muted-foreground))" : "white",
                 }}>
-                {allVoted ? "🎉 Reveal Votes" : voteCount > 0 ? `Reveal (${voteCount}/${voters.length})` : "Waiting for votes…"}
+                {allVoted ? "🎉 Reveal Votes" : voteCount > 0 ? `Reveal (${voteCount}/${onlineVoters.length})` : "Waiting for votes…"}
               </button>
             ) : (
               <button onClick={handleReset}
-                className="flex-1 py-3 bg-[hsl(var(--secondary))] hover:bg-[hsl(var(--muted))] border border-[hsl(var(--border))] text-[hsl(var(--secondary-foreground))] font-semibold rounded-[var(--radius)] transition-colors">
+                className="flex-1 py-3 bg-[hsl(var(--secondary))] hover:bg-[hsl(var(--muted))] border border-[hsl(var(--border))] text-[hsl(var(--secondary-foreground))] font-semibold rounded-[var(--radius)] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]">
                 🔄 New Round
               </button>
             )}
